@@ -1,0 +1,415 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+//  ENUMS
+// ─────────────────────────────────────────────
+
+enum Role {
+  SELLER
+  BUYER
+  EXPERT
+  ADMIN
+}
+
+enum AuctionStatus {
+  UPCOMING
+  ACTIVE
+  CLOSED
+}
+
+enum TableStatus {
+  WAITING    // ยังไม่เริ่ม
+  OPEN       // เปิดรับราคา
+  CLOSED     // ปิดแล้ว
+}
+
+enum ProductStatus {
+  PENDING      // รอชั่งน้ำหนัก / รอเข้าประมูล
+  ACTIVE       // กำลังประมูล
+  SOLD         // ขายได้
+  WITHDRAWN    // ถูกดึงกลับ (reserve price)
+  CANCELLED    // ผู้ขายยกเลิกหลังประมูล
+}
+
+enum TransactionStatus {
+  PENDING
+  PAID
+  SETTLED   // โอนเงินให้ผู้ขายแล้ว
+  CANCELLED
+}
+
+enum DocumentType {
+  WEIGHT_SLIP        // ใบชั่งน้ำหนัก
+  SELLER_RECEIPT     // ใบเสร็จขาย
+  BUYER_RECEIPT      // ใบเสร็จซื้อ
+  WINNER_LIST        // รายการชนะประมูล
+  CO_CERTIFICATE     // C/O
+  HC_CERTIFICATE     // H/C
+  MOVEMENT_PERMIT    // ใบอนุญาตขนย้าย
+}
+
+enum LogisticStatus {
+  PENDING
+  PREPARING
+  SHIPPED
+  DELIVERED
+}
+
+// ─────────────────────────────────────────────
+//  USER & AUTH
+// ─────────────────────────────────────────────
+
+model User {
+  id          String   @id @default(uuid())
+  email       String   @unique
+  phone       String?  @unique
+  passwordHash String
+  firstName   String
+  lastName    String
+  role        Role
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  sellerProfile   SellerProfile?
+  buyerProfile    BuyerProfile?
+  expertProfile   ExpertProfile?
+  adminProfile    AdminProfile?
+
+  // Owned products (as seller)
+  products        Product[]  @relation("SellerProducts")
+
+  // Bids placed (as buyer)
+  bids            Bid[]
+
+  // Expert scorings
+  scorings        ExpertScoring[]
+
+  // Notifications
+  notifications   Notification[]
+
+  @@map("users")
+}
+
+model SellerProfile {
+  id          String  @id @default(uuid())
+  userId      String  @unique
+  user        User    @relation(fields: [userId], references: [id])
+  bankAccount String?
+  bankName    String?
+  taxId       String?
+  clusterId   String?
+  cluster     Cluster? @relation(fields: [clusterId], references: [id])
+
+  @@map("seller_profiles")
+}
+
+model BuyerProfile {
+  id            String  @id @default(uuid())
+  userId        String  @unique
+  user          User    @relation(fields: [userId], references: [id])
+  bankAccount   String?
+  bankName      String?
+  taxId         String?
+  creditLimit   Decimal @default(0) @db.Decimal(12, 2)
+  depositAmount Decimal @default(0) @db.Decimal(12, 2)
+
+  @@map("buyer_profiles")
+}
+
+model ExpertProfile {
+  id           String  @id @default(uuid())
+  userId       String  @unique
+  user         User    @relation(fields: [userId], references: [id])
+  specialization String?
+  certNumber   String?
+
+  @@map("expert_profiles")
+}
+
+model AdminProfile {
+  id     String @id @default(uuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id])
+  level  Int    @default(1) // 1=staff, 2=manager, 3=super
+
+  @@map("admin_profiles")
+}
+
+// ─────────────────────────────────────────────
+//  CLUSTER (กลุ่มผู้ขาย)
+// ─────────────────────────────────────────────
+
+model Cluster {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+
+  sellers     SellerProfile[]
+  products    Product[]
+
+  @@map("clusters")
+}
+
+// ─────────────────────────────────────────────
+//  AUCTION SESSION & TABLES
+// ─────────────────────────────────────────────
+
+model AuctionSession {
+  id          String        @id @default(uuid())
+  name        String        // e.g. "รอบเช้า 23 เม.ย. 2026"
+  sessionDate DateTime
+  status      AuctionStatus @default(UPCOMING)
+  notes       String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  tables      AuctionTable[]
+
+  @@map("auction_sessions")
+}
+
+model AuctionTable {
+  id          String       @id @default(uuid())
+  sessionId   String
+  session     AuctionSession @relation(fields: [sessionId], references: [id])
+  tableNumber Int
+  status      TableStatus  @default(WAITING)
+  openAt      DateTime?
+  closeAt     DateTime?    // scheduled close time
+  closedAt    DateTime?    // actual close time
+  maxBidTime  Int          @default(3600) // seconds default 60 min
+
+  products    Product[]
+
+  @@unique([sessionId, tableNumber])
+  @@map("auction_tables")
+}
+
+// ─────────────────────────────────────────────
+//  PRODUCT (ถุงรังนก)
+// ─────────────────────────────────────────────
+
+model Product {
+  id              String        @id @default(uuid())
+  bagNumber       String        // barcode / bag label
+  sellerId        String
+  seller          User          @relation("SellerProducts", fields: [sellerId], references: [id])
+  clusterId       String?
+  cluster         Cluster?      @relation(fields: [clusterId], references: [id])
+  tableId         String?
+  table           AuctionTable? @relation(fields: [tableId], references: [id])
+
+  // Physical properties
+  weightGrams     Int           // weight in grams
+  grade           String?       // เกรด A/B/C
+  nestType        String?       // ประเภทรังนก
+
+  // Pricing
+  memoPrice       Decimal?      @db.Decimal(10, 2)  // ราคาคาดหวัง
+  quickClosePrice Decimal?      @db.Decimal(10, 2)  // ราคาปิดด่วน
+  reservePrice    Decimal?      @db.Decimal(10, 2)  // ราคาประกัน
+  finalPrice      Decimal?      @db.Decimal(10, 2)  // ราคาที่ขายได้จริง
+
+  status          ProductStatus @default(PENDING)
+
+  // Post-auction cancel (seller can cancel ≤2 bags)
+  cancelledBySeller Boolean     @default(false)
+  cancelReason      String?
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  bids            Bid[]
+  scoring         ExpertScoring?
+  transaction     Transaction?
+
+  @@map("products")
+}
+
+// ─────────────────────────────────────────────
+//  BIDS
+// ─────────────────────────────────────────────
+
+model Bid {
+  id          String   @id @default(uuid())
+  productId   String
+  product     Product  @relation(fields: [productId], references: [id])
+  buyerId     String
+  buyer       User     @relation(fields: [buyerId], references: [id])
+
+  amount      Decimal  @db.Decimal(10, 2)
+  bidNumber   Int      // 1st or 2nd bid by this buyer on this product
+  isWinning   Boolean  @default(false)
+  isAnomaly   Boolean  @default(false)  // flagged by anomaly detection
+
+  memoNote    String?  // buyer's private memo
+
+  createdAt   DateTime @default(now())
+
+  @@unique([productId, buyerId, bidNumber])
+  @@map("bids")
+}
+
+// ─────────────────────────────────────────────
+//  EXPERT SCORING
+// ─────────────────────────────────────────────
+
+model ExpertScoring {
+  id           String  @id @default(uuid())
+  productId    String  @unique
+  product      Product @relation(fields: [productId], references: [id])
+  expertId     String
+  expert       User    @relation(fields: [expertId], references: [id])
+
+  // Quality scores (1–10)
+  gradeScore      Int    @default(0)
+  colorScore      Int    @default(0)
+  cleanlinessScore Int   @default(0)
+  moistureScore   Int    @default(0)
+  overallScore    Int    @default(0)
+
+  gradeLabel      String?  // A, B, C, Premium
+  recommendation  String?  // Expert's content / review text
+  mediaUrl        String?  // photo or video URL
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("expert_scorings")
+}
+
+// ─────────────────────────────────────────────
+//  TRANSACTIONS & PAYMENTS
+// ─────────────────────────────────────────────
+
+model Transaction {
+  id              String            @id @default(uuid())
+  productId       String            @unique
+  product         Product           @relation(fields: [productId], references: [id])
+
+  buyerId         String
+  sellerId        String
+
+  salePrice       Decimal           @db.Decimal(10, 2)
+  serviceFeeRate  Decimal           @default(0.01) @db.Decimal(5, 4) // 1%
+  serviceFee      Decimal           @db.Decimal(10, 2)
+  netSellerAmount Decimal           @db.Decimal(10, 2) // salePrice - serviceFee
+
+  status          TransactionStatus @default(PENDING)
+
+  paidAt          DateTime?
+  settledAt       DateTime?
+
+  documents       Document[]
+  logistic        Logistic?
+  payments        Payment[]
+
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@map("transactions")
+}
+
+model Payment {
+  id              String   @id @default(uuid())
+  transactionId   String
+  transaction     Transaction @relation(fields: [transactionId], references: [id])
+
+  amount          Decimal  @db.Decimal(10, 2)
+  method          String   // PROMPTPAY, BANK_TRANSFER, CASH
+  reference       String?  // payment reference number
+  qrCodeData      String?  // PromptPay QR data
+  isPaid          Boolean  @default(false)
+  paidAt          DateTime?
+
+  createdAt       DateTime @default(now())
+
+  @@map("payments")
+}
+
+// ─────────────────────────────────────────────
+//  DOCUMENTS
+// ─────────────────────────────────────────────
+
+model Document {
+  id            String       @id @default(uuid())
+  transactionId String?
+  transaction   Transaction? @relation(fields: [transactionId], references: [id])
+
+  type          DocumentType
+  fileUrl       String
+  generatedAt   DateTime     @default(now())
+
+  @@map("documents")
+}
+
+// ─────────────────────────────────────────────
+//  LOGISTICS
+// ─────────────────────────────────────────────
+
+model Logistic {
+  id              String         @id @default(uuid())
+  transactionId   String         @unique
+  transaction     Transaction    @relation(fields: [transactionId], references: [id])
+
+  carrier         String?
+  trackingNumber  String?
+  status          LogisticStatus @default(PENDING)
+  estimatedDelivery DateTime?
+  deliveredAt     DateTime?
+  notes           String?
+
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@map("logistics")
+}
+
+// ─────────────────────────────────────────────
+//  NOTIFICATIONS
+// ─────────────────────────────────────────────
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  title     String
+  message   String
+  type      String   // BID_UPDATE, AUCTION_CLOSE, ANOMALY, PAYMENT, etc.
+  isRead    Boolean  @default(false)
+  data      Json?    // extra payload
+  createdAt DateTime @default(now())
+
+  @@map("notifications")
+}
+
+// ─────────────────────────────────────────────
+//  ANOMALY ALERTS
+// ─────────────────────────────────────────────
+
+model AnomalyAlert {
+  id          String   @id @default(uuid())
+  bidId       String
+  productId   String
+  buyerId     String
+  amount      Decimal  @db.Decimal(10, 2)
+  avgAmount   Decimal  @db.Decimal(10, 2)
+  deviation   Decimal  @db.Decimal(10, 4) // % deviation
+  resolved    Boolean  @default(false)
+  resolvedBy  String?
+  resolvedAt  DateTime?
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  @@map("anomaly_alerts")
+}
